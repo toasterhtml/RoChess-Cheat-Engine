@@ -4,12 +4,13 @@ local Players = game:GetService("Players")
 
 local localPlayer = Players.LocalPlayer
 
-local CHESS_API_URL = "https://chess-api.com/v1"
+local CHESSVOX_URL = "https://chessvox.com/api/v1/best-move"
+local FALLBACK_URL = "https://chess-api.com/v1"
 local START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 local env: { [any]: any } = (typeof(getgenv) == "function" and getgenv()) or _G
-if typeof(env.__ROCHESS_STOCKFISH_CLEANUP) == "function" then
-	pcall(env.__ROCHESS_STOCKFISH_CLEANUP)
+if typeof(env.__ROCHESS_FREE_CLEANUP) == "function" then
+	pcall(env.__ROCHESS_FREE_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
@@ -123,10 +124,29 @@ local function getRequestFn(): ((any) -> any)?
 	return nil
 end
 
+local function extractUci(data: any): string?
+	if type(data) ~= "table" then
+		return nil
+	end
+	if type(data.from) == "string" and type(data.to) == "string" then
+		return string.lower(data.from .. data.to)
+	end
+	if type(data.best_move) == "string" then
+		return string.match(string.lower(data.best_move), "[a-h][1-8][a-h][1-8][qrbn]?")
+	end
+	if type(data.move) == "string" then
+		return string.match(string.lower(data.move), "[a-h][1-8][a-h][1-8][qrbn]?")
+	end
+	if type(data.lan) == "string" then
+		return string.match(string.lower(data.lan), "[a-h][1-8][a-h][1-8][qrbn]?")
+	end
+	return nil
+end
+
 local function fetchBestUciMove(fenInput: string?): string?
 	local req = getRequestFn()
 	if typeof(req) ~= "function" then
-		warn("HTTP function is nil in executor; call ApplyBestMoveFromUci('e2e4') manually")
+		warn("HTTP function is nil in executor")
 		return nil
 	end
 
@@ -134,57 +154,45 @@ local function fetchBestUciMove(fenInput: string?): string?
 		then fenInput
 		else START_FEN
 
+	-- 1) Бесплатный Stockfish endpoint ChessVox без ключа (depth 1..16)
+	local encodedFen = HttpService:UrlEncode(fen)
+	local okVox, resVox = pcall(req, {
+		Url = CHESSVOX_URL .. "?fen=" .. encodedFen .. "&depth=12",
+		Method = "GET",
+	})
+	if okVox and type(resVox) == "table" and type(resVox.Body) == "string" and #resVox.Body > 0 then
+		local decOk, data = pcall(function()
+			return HttpService:JSONDecode(resVox.Body)
+		end)
+		local move = decOk and extractUci(data) or nil
+		if move then
+			return move
+		end
+	end
+
+	-- 2) Запасной бесплатный Stockfish API
 	local encodeOk, bodyStr = pcall(function()
 		return HttpService:JSONEncode({ fen = fen })
 	end)
-	if not encodeOk or type(bodyStr) ~= "string" then
-		return nil
-	end
-
-	local maxAttempts = 2
-	for attempt = 1, maxAttempts do
-		local ok, res = pcall(req, {
-			Url = CHESS_API_URL,
+	if encodeOk and type(bodyStr) == "string" then
+		local okFb, resFb = pcall(req, {
+			Url = FALLBACK_URL,
 			Method = "POST",
 			Headers = { ["Content-Type"] = "application/json" },
 			Body = bodyStr,
 		})
-
-		if ok and type(res) == "table" and type(res.Body) == "string" then
-			if string.find(res.Body, "504 Gateway Time%-out") then
-				warn("Chess API 504 timeout, retry", attempt)
-				if attempt < maxAttempts then
-					task.wait(1.5)
-					continue
-				end
-			end
-
-			local decodedOk, data = pcall(function()
-				return HttpService:JSONDecode(res.Body)
+		if okFb and type(resFb) == "table" and type(resFb.Body) == "string" then
+			local decOk, data = pcall(function()
+				return HttpService:JSONDecode(resFb.Body)
 			end)
-
-			if decodedOk and type(data) == "table" then
-				if type(data.from) == "string" and type(data.to) == "string" then
-					return string.lower(data.from .. data.to)
-				end
-				if type(data.move) == "string" then
-					return string.match(string.lower(data.move), "[a-h][1-8][a-h][1-8][qrbn]?")
-				end
-				if type(data.lan) == "string" then
-					return string.match(string.lower(data.lan), "[a-h][1-8][a-h][1-8][qrbn]?")
-				end
-			end
-
-			warn("Unexpected Chess API response:", res.Body)
-			return nil
-		else
-			warn("Chess API request failed:", res)
-			if attempt < maxAttempts then
-				task.wait(1.5)
+			local move = decOk and extractUci(data) or nil
+			if move then
+				return move
 			end
 		end
 	end
 
+	warn("Free chess APIs did not return a move")
 	return nil
 	end
 	local function applyBestMoveFromUci(uci: string)
@@ -213,7 +221,7 @@ local function cleanup()
 	end)
 end
 
-env.__ROCHESS_STOCKFISH_CLEANUP = cleanup
+env.__ROCHESS_FREE_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
 env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
 env.ClearRoChess2dArrow = clear2dArrow
