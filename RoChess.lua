@@ -9,8 +9,8 @@ local ENDPOINT = "https://api.aimlapi.com/v1/chat/completions"
 local MODEL_ID = "openai/gpt-4o-mini"
 
 local env = getgenv and getgenv() or _G
-if env.__ROCHESS_2D_ARROW_CLEANUP then
-	pcall(env.__ROCHESS_2D_ARROW_CLEANUP)
+if env.__ROCHESS_FULL_CLEANUP then
+	pcall(env.__ROCHESS_FULL_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
@@ -108,7 +108,99 @@ local function show2dMoveArrow(fromSq: string, toSq: string)
 	end
 	draw2dArrow(fromObj, toObj, Color3.fromRGB(0, 230, 120))
 end
+-- Собирает текстовый слепок видимых элементов доски/клеток в UI для передачи модели
+local function collectUiBoardSnapshot(): string
+	local lines: { string } = {}
+	for _, root in ipairs(getUiRoots()) do
+		for _, desc in ipairs(root:GetDescendants()) do
+			if desc:IsA("GuiObject") and desc.Visible then
+				local n = desc.Name
+				if string.match(n, "^[A-Ha-h][1-8]$") then
+					local pieceInfo = ""
+					for _, child in ipairs(desc:GetDescendants()) do
+						if child:IsA("ImageLabel") and child.Image ~= "" then
+							pieceInfo = child.Image
+							break
+						elseif child:IsA("TextLabel") and child.Text ~= "" then
+							pieceInfo = child.Text
+							break
+						end
+					end
+					table.insert(lines, string.upper(n) .. ":" .. (pieceInfo ~= "" and pieceInfo or "empty"))
+				end
+			end
+		end
+	end
+	return table.concat(lines, ", ")
+end
+local function getRequestFn()
+	if typeof(request) == "function" then
+		return request
+	end
+	if typeof(http_request) == "function" then
+		return http_request
+	end
+	if type(syn) == "table" and typeof(syn.request) == "function" then
+		return syn.request
+	end
+	if type(http) == "table" and typeof(http.request) == "function" then
+		return http.request
+	end
+	return nil
+end
+
+local function fetchBestUciMove(positionOrSnapshot: string): string?
+	local req = getRequestFn()
+	if typeof(req) ~= "function" then
+		warn("HTTP-функция в экзекуторе равна nil — вызови ApplyBestMoveFromUci('e2e4') напрямую")
+		return nil
+	end
+
+	local ok, res = pcall(req, {
+		Url = ENDPOINT,
+		Method = "POST",
+		Headers = {
+			["Authorization"] = "Bearer " .. API_KEY,
+			["Content-Type"] = "application/json",
+		},
+		Body = HttpService:JSONEncode({
+			model = MODEL_ID,
+			temperature = 0.1,
+			max_tokens = 16,
+			messages = {
+				{
+					role = "system",
+					content = "Return ONLY the best chess move in UCI format like e2e4. No extra text.",
+				},
+				{
+					role = "user",
+					content = "Board state: " .. positionOrSnapshot,
+				},
+			},
+		}),
+	})
+
+	if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then
+		warn("Ошибка запроса к AIML API:", res)
+		return nil
+	end
+
+	local decodedOk, data = pcall(function()
+		return HttpService:JSONDecode(res.Body)
+	end)
+
+	if decodedOk and type(data) == "table" and data.choices and data.choices[1] and data.choices[1].message then
+		local text = tostring(data.choices[1].message.content or "")
+		return string.match(string.lower(text), "[a-h][1-8][a-h][1-8][qrbn]?")
+	end
+
+	warn("Неожиданный ответ API:", res.Body)
+	return nil
+end
 local function applyBestMoveFromUci(uci: string)
+	if type(uci) ~= "string" then
+		return
+	end
 	local clean = string.match(string.lower(uci), "[a-h][1-8][a-h][1-8][qrbn]?")
 	if not clean then
 		warn("Неверный UCI-ход:", uci)
@@ -117,8 +209,10 @@ local function applyBestMoveFromUci(uci: string)
 	show2dMoveArrow(string.sub(clean, 1, 2), string.sub(clean, 3, 4))
 end
 
-local function updateBestMoveArrowByFen(fen: string)
-	local move = fetchBestUciMove(fen)
+local function updateBestMoveFromUi()
+	local snapshot = collectUiBoardSnapshot()
+	local inputStr = if #snapshot > 0 then snapshot else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	local move = fetchBestUciMove(inputStr)
 	if move then
 		applyBestMoveFromUci(move)
 	end
@@ -129,9 +223,13 @@ local function cleanup()
 	overlayGui:Destroy()
 end
 
-env.__ROCHESS_2D_ARROW_CLEANUP = cleanup
+env.__ROCHESS_FULL_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
-env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
+env.UpdateBestMoveFromUi = updateBestMoveFromUi
 env.ClearRoChess2dArrow = clear2dArrow
 
-updateBestMoveArrowByFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+-- Безопасный запуск без падения, если HTTP в экзекуторе недоступен
+task.spawn(function()
+	updateBestMoveFromUi()
+end)
+	
