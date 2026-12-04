@@ -4,23 +4,24 @@ local Players = game:GetService("Players")
 
 local localPlayer = Players.LocalPlayer
 
-local CHESS_API_URL = "https://chess-api.com/v1"
-local START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+local API_KEY = "637a531d49bdbb9982525c2d1f72e281"
+local ENDPOINT = "https://api.aimlapi.com/v1/chat/completions"
+local MODEL_ID = "openai/gpt-4o-mini"
 
-local env: { [any]: any } = (typeof(getgenv) == "function" and getgenv()) or _G
-if typeof(env.__ROCHESS_STOCKFISH_CLEANUP) == "function" then
-	pcall(env.__ROCHESS_STOCKFISH_CLEANUP)
+local env = getgenv and getgenv() or _G
+if env.__ROCHESS_FULL_CLEANUP then
+	pcall(env.__ROCHESS_FULL_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
-	if typeof(gethui) == "function" then
+	if gethui then
 		local ok, hui = pcall(gethui)
 		if ok and typeof(hui) == "Instance" then
 			table.insert(roots, hui)
 		end
 	end
 	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:FindFirstChild("PlayerGui")
-	if typeof(playerGui) == "Instance" then
+	if playerGui then
 		table.insert(roots, playerGui)
 	end
 	return roots
@@ -102,12 +103,37 @@ local function show2dMoveArrow(fromSq: string, toSq: string)
 	local fromObj = findSquareGui(fromSq)
 	local toObj = findSquareGui(toSq)
 	if not fromObj or not toObj then
-		warn("2D squares not found:", fromSq, toSq)
+		warn("Не найдены 2D-клетки:", fromSq, toSq)
 		return
 	end
 	draw2dArrow(fromObj, toObj, Color3.fromRGB(0, 230, 120))
 end
-local function getRequestFn(): ((any) -> any)?
+-- Собирает текстовый слепок видимых элементов доски/клеток в UI для передачи модели
+local function collectUiBoardSnapshot(): string
+	local lines: { string } = {}
+	for _, root in ipairs(getUiRoots()) do
+		for _, desc in ipairs(root:GetDescendants()) do
+			if desc:IsA("GuiObject") and desc.Visible then
+				local n = desc.Name
+				if string.match(n, "^[A-Ha-h][1-8]$") then
+					local pieceInfo = ""
+					for _, child in ipairs(desc:GetDescendants()) do
+						if child:IsA("ImageLabel") and child.Image ~= "" then
+							pieceInfo = child.Image
+							break
+						elseif child:IsA("TextLabel") and child.Text ~= "" then
+							pieceInfo = child.Text
+							break
+						end
+					end
+					table.insert(lines, string.upper(n) .. ":" .. (pieceInfo ~= "" and pieceInfo or "empty"))
+				end
+			end
+		end
+	end
+	return table.concat(lines, ", ")
+end
+local function getRequestFn()
 	if typeof(request) == "function" then
 		return request
 	end
@@ -123,33 +149,39 @@ local function getRequestFn(): ((any) -> any)?
 	return nil
 end
 
-local function fetchBestUciMove(fenInput: string?): string?
+local function fetchBestUciMove(positionOrSnapshot: string): string?
 	local req = getRequestFn()
 	if typeof(req) ~= "function" then
-		warn("HTTP function is nil in executor; call ApplyBestMoveFromUci('e2e4') manually")
-		return nil
-	end
-
-	local fen = if type(fenInput) == "string" and string.find(fenInput, "/")
-		then fenInput
-		else START_FEN
-
-	local encodeOk, bodyStr = pcall(function()
-		return HttpService:JSONEncode({ fen = fen })
-	end)
-	if not encodeOk or type(bodyStr) ~= "string" then
+		warn("HTTP-функция в экзекуторе равна nil — вызови ApplyBestMoveFromUci('e2e4') напрямую")
 		return nil
 	end
 
 	local ok, res = pcall(req, {
-		Url = CHESS_API_URL,
+		Url = ENDPOINT,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
-		Body = bodyStr,
+		Headers = {
+			["Authorization"] = "Bearer " .. API_KEY,
+			["Content-Type"] = "application/json",
+		},
+		Body = HttpService:JSONEncode({
+			model = MODEL_ID,
+			temperature = 0.1,
+			max_tokens = 16,
+			messages = {
+				{
+					role = "system",
+					content = "Return ONLY the best chess move in UCI format like e2e4. No extra text.",
+				},
+				{
+					role = "user",
+					content = "Board state: " .. positionOrSnapshot,
+				},
+			},
+		}),
 	})
 
 	if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then
-		warn("Chess API request failed:", res)
+		warn("Ошибка запроса к AIML API:", res)
 		return nil
 	end
 
@@ -157,53 +189,47 @@ local function fetchBestUciMove(fenInput: string?): string?
 		return HttpService:JSONDecode(res.Body)
 	end)
 
-	if decodedOk and type(data) == "table" then
-		if type(data.from) == "string" and type(data.to) == "string" then
-			return string.lower(data.from .. data.to)
-		end
-		if type(data.move) == "string" then
-			return string.match(string.lower(data.move), "[a-h][1-8][a-h][1-8][qrbn]?")
-		end
-		if type(data.lan) == "string" then
-			return string.match(string.lower(data.lan), "[a-h][1-8][a-h][1-8][qrbn]?")
-		end
+	if decodedOk and type(data) == "table" and data.choices and data.choices[1] and data.choices[1].message then
+		local text = tostring(data.choices[1].message.content or "")
+		return string.match(string.lower(text), "[a-h][1-8][a-h][1-8][qrbn]?")
 	end
 
-	warn("Unexpected Chess API response:", res.Body)
+	warn("Неожиданный ответ API:", res.Body)
 	return nil
-	end
-	local function applyBestMoveFromUci(uci: string)
+end
+local function applyBestMoveFromUci(uci: string)
 	if type(uci) ~= "string" then
 		return
 	end
 	local clean = string.match(string.lower(uci), "[a-h][1-8][a-h][1-8][qrbn]?")
 	if not clean then
-		warn("Invalid UCI move:", uci)
+		warn("Неверный UCI-ход:", uci)
 		return
 	end
 	show2dMoveArrow(string.sub(clean, 1, 2), string.sub(clean, 3, 4))
 end
 
-local function updateBestMoveArrowByFen(fen: string?)
-	local move = fetchBestUciMove(fen)
-	if type(move) == "string" then
+local function updateBestMoveFromUi()
+	local snapshot = collectUiBoardSnapshot()
+	local inputStr = if #snapshot > 0 then snapshot else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	local move = fetchBestUciMove(inputStr)
+	if move then
 		applyBestMoveFromUci(move)
 	end
 end
 
 local function cleanup()
 	clear2dArrow()
-	pcall(function()
-		overlayGui:Destroy()
-	end)
+	overlayGui:Destroy()
 end
 
-env.__ROCHESS_STOCKFISH_CLEANUP = cleanup
+env.__ROCHESS_FULL_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
-env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
+env.UpdateBestMoveFromUi = updateBestMoveFromUi
 env.ClearRoChess2dArrow = clear2dArrow
 
+-- Безопасный запуск без падения, если HTTP в экзекуторе недоступен
 task.spawn(function()
-	pcall(updateBestMoveArrowByFen, START_FEN)
+	updateBestMoveFromUi()
 end)
 	
