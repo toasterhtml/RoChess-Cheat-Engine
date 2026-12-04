@@ -8,20 +8,20 @@ local API_KEY = "637a531d49bdbb9982525c2d1f72e281"
 local ENDPOINT = "https://api.aimlapi.com/v1/chat/completions"
 local MODEL_ID = "openai/gpt-4o-mini"
 
-local env = getgenv and getgenv() or _G
-if env.__ROCHESS_FULL_CLEANUP then
-	pcall(env.__ROCHESS_FULL_CLEANUP)
+local env: { [any]: any } = (typeof(getgenv) == "function" and getgenv()) or _G
+if typeof(env.__ROCHESS_FIXED_CLEANUP) == "function" then
+	pcall(env.__ROCHESS_FIXED_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
-	if gethui then
+	if typeof(gethui) == "function" then
 		local ok, hui = pcall(gethui)
 		if ok and typeof(hui) == "Instance" then
 			table.insert(roots, hui)
 		end
 	end
 	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:FindFirstChild("PlayerGui")
-	if playerGui then
+	if typeof(playerGui) == "Instance" then
 		table.insert(roots, playerGui)
 	end
 	return roots
@@ -103,12 +103,11 @@ local function show2dMoveArrow(fromSq: string, toSq: string)
 	local fromObj = findSquareGui(fromSq)
 	local toObj = findSquareGui(toSq)
 	if not fromObj or not toObj then
-		warn("Не найдены 2D-клетки:", fromSq, toSq)
+		warn("2D squares not found:", fromSq, toSq)
 		return
 	end
 	draw2dArrow(fromObj, toObj, Color3.fromRGB(0, 230, 120))
 end
--- Собирает текстовый слепок видимых элементов доски/клеток в UI для передачи модели
 local function collectUiBoardSnapshot(): string
 	local lines: { string } = {}
 	for _, root in ipairs(getUiRoots()) do
@@ -133,7 +132,7 @@ local function collectUiBoardSnapshot(): string
 	end
 	return table.concat(lines, ", ")
 end
-local function getRequestFn()
+local function getRequestFn(): ((any) -> any)?
 	if typeof(request) == "function" then
 		return request
 	end
@@ -152,18 +151,13 @@ end
 local function fetchBestUciMove(positionOrSnapshot: string): string?
 	local req = getRequestFn()
 	if typeof(req) ~= "function" then
-		warn("HTTP-функция в экзекуторе равна nil — вызови ApplyBestMoveFromUci('e2e4') напрямую")
+		warn("HTTP request function is nil in this executor; use ApplyBestMoveFromUci('e2e4')")
 		return nil
 	end
 
-	local ok, res = pcall(req, {
-		Url = ENDPOINT,
-		Method = "POST",
-		Headers = {
-			["Authorization"] = "Bearer " .. API_KEY,
-			["Content-Type"] = "application/json",
-		},
-		Body = HttpService:JSONEncode({
+	local bodyStr = ""
+	local encodeOk, encoded = pcall(function()
+		return HttpService:JSONEncode({
 			model = MODEL_ID,
 			temperature = 0.1,
 			max_tokens = 16,
@@ -177,11 +171,25 @@ local function fetchBestUciMove(positionOrSnapshot: string): string?
 					content = "Board state: " .. positionOrSnapshot,
 				},
 			},
-		}),
+		})
+	end)
+	if not encodeOk or type(encoded) ~= "string" then
+		return nil
+	end
+	bodyStr = encoded
+
+	local ok, res = pcall(req, {
+		Url = ENDPOINT,
+		Method = "POST",
+		Headers = {
+			["Authorization"] = "Bearer " .. API_KEY,
+			["Content-Type"] = "application/json",
+		},
+		Body = bodyStr,
 	})
 
 	if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then
-		warn("Ошибка запроса к AIML API:", res)
+		warn("AIML API request failed:", res)
 		return nil
 	end
 
@@ -189,12 +197,14 @@ local function fetchBestUciMove(positionOrSnapshot: string): string?
 		return HttpService:JSONDecode(res.Body)
 	end)
 
-	if decodedOk and type(data) == "table" and data.choices and data.choices[1] and data.choices[1].message then
-		local text = tostring(data.choices[1].message.content or "")
-		return string.match(string.lower(text), "[a-h][1-8][a-h][1-8][qrbn]?")
+	if decodedOk and type(data) == "table" and type(data.choices) == "table" and type(data.choices[1]) == "table" then
+		local msg = data.choices[1].message
+		if type(msg) == "table" and type(msg.content) == "string" then
+			return string.match(string.lower(msg.content), "[a-h][1-8][a-h][1-8][qrbn]?")
+		end
 	end
 
-	warn("Неожиданный ответ API:", res.Body)
+	warn("Unexpected AIML API response:", res.Body)
 	return nil
 end
 local function applyBestMoveFromUci(uci: string)
@@ -203,33 +213,39 @@ local function applyBestMoveFromUci(uci: string)
 	end
 	local clean = string.match(string.lower(uci), "[a-h][1-8][a-h][1-8][qrbn]?")
 	if not clean then
-		warn("Неверный UCI-ход:", uci)
+		warn("Invalid UCI move:", uci)
 		return
 	end
 	show2dMoveArrow(string.sub(clean, 1, 2), string.sub(clean, 3, 4))
 end
 
-local function updateBestMoveFromUi()
-	local snapshot = collectUiBoardSnapshot()
-	local inputStr = if #snapshot > 0 then snapshot else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+local function updateBestMoveArrowByFen(fenOrSnapshot: string?)
+	local snapshot = if type(fenOrSnapshot) == "string" and #fenOrSnapshot > 0
+		then fenOrSnapshot
+		else collectUiBoardSnapshot()
+	local inputStr = if #snapshot > 0
+		then snapshot
+		else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
 	local move = fetchBestUciMove(inputStr)
-	if move then
+	if type(move) == "string" then
 		applyBestMoveFromUci(move)
 	end
 end
 
 local function cleanup()
 	clear2dArrow()
-	overlayGui:Destroy()
+	pcall(function()
+		overlayGui:Destroy()
+	end)
 end
 
-env.__ROCHESS_FULL_CLEANUP = cleanup
+env.__ROCHESS_FIXED_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
-env.UpdateBestMoveFromUi = updateBestMoveFromUi
+env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
 env.ClearRoChess2dArrow = clear2dArrow
 
--- Безопасный запуск без падения, если HTTP в экзекуторе недоступен
 task.spawn(function()
-	updateBestMoveFromUi()
+	pcall(updateBestMoveArrowByFen)
 end)
-	
+		
