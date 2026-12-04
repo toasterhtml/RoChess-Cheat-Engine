@@ -23,8 +23,8 @@ local FALLBACK_URL: string = "https://chess-api.com/v1"
 local START_FEN: string = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 local env: { [any]: any } = (typeof(getgenv) == "function" and getgenv()) or _G
-if typeof(env.__ROCHESS_TS_CLEANUP) == "function" then
-	pcall(env.__ROCHESS_TS_CLEANUP)
+if typeof(env.__ROCHESS_FULL_FIXED_CLEANUP) == "function" then
+	pcall(env.__ROCHESS_FULL_FIXED_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
@@ -54,16 +54,19 @@ for _, root: Instance in ipairs(getUiRoots()) do
 		overlayGui.Parent = root
 	end)
 	if ok and overlayGui.Parent == root then
-		print("[RoChess] Overlay attached to:", root:GetFullName())
+		print("[RoChess] Overlay mounted in:", root:GetFullName())
 		break
 	end
 end
 
-local function clear2dArrow(): ()
+local function clearGuiArrow(): ()
 	for _, child: Instance in ipairs(overlayGui:GetChildren()) do
-		child:Destroy()
+		if child:IsA("GuiObject") and string.find(child.Name, "^RoChessArrow") then
+			child:Destroy()
+		end
 	end
 end
+
 local function findSquareGui(squareName: string): GuiObject?
 	local variants: { string } = { squareName, string.upper(squareName), string.lower(squareName) }
 	for _, root: Instance in ipairs(getUiRoots()) do
@@ -77,44 +80,51 @@ local function findSquareGui(squareName: string): GuiObject?
 	return nil
 end
 
-local function draw2dArrow(fromObj: GuiObject, toObj: GuiObject, color: Color3?): ()
-	clear2dArrow()
+local function drawGuiArrow(fromObj: GuiObject, toObj: GuiObject, color: Color3?): ()
+	clearGuiArrow()
 
-	local activeColor: Color3 = color or Color3.fromRGB(0, 230, 120)
+	local arrowColor: Color3 = color or Color3.fromRGB(0, 235, 130)
 	local p1: Vector2 = fromObj.AbsolutePosition + (fromObj.AbsoluteSize * 0.5)
 	local p2: Vector2 = toObj.AbsolutePosition + (toObj.AbsoluteSize * 0.5)
 	local delta: Vector2 = p2 - p1
-	local dist: number = delta.Magnitude
-
-	if dist < 4 then
-		warn("[RoChess] Square distance too small:", dist)
+	local distance: number = delta.Magnitude
+	if distance < 4 then
+		warn("[RoChess] Arrow distance too short:", distance)
 		return
 	end
 
 	local angleDeg: number = math.deg(math.atan2(delta.Y, delta.X))
-	local mid: Vector2 = (p1 + p2) * 0.5
+	local headSize: number = math.clamp(math.min(fromObj.AbsoluteSize.X, fromObj.AbsoluteSize.Y) * 0.42, 16, 34)
+	local shaftLength: number = math.max(4, distance - (headSize * 0.65))
+	local shaftMid: Vector2 = p1 + (delta.Unit * (shaftLength * 0.5))
 
 	local shaft: Frame = Instance.new("Frame")
-	shaft.Name = "MoveArrowShaft"
+	shaft.Name = "RoChessArrowShaft"
 	shaft.AnchorPoint = Vector2.new(0.5, 0.5)
-	shaft.Position = UDim2.fromOffset(mid.X, mid.Y)
-	shaft.Size = UDim2.fromOffset(dist, 5)
+	shaft.Position = UDim2.fromOffset(shaftMid.X, shaftMid.Y)
+	shaft.Size = UDim2.fromOffset(shaftLength, 6)
 	shaft.Rotation = angleDeg
-	shaft.BackgroundColor3 = activeColor
+	shaft.BackgroundColor3 = arrowColor
 	shaft.BorderSizePixel = 0
+	shaft.ZIndex = 10
 	shaft.Parent = overlayGui
 
+	local corner: UICorner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = shaft
+
 	local tip: TextLabel = Instance.new("TextLabel")
-	tip.Name = "MoveArrowTip"
+	tip.Name = "RoChessArrowHead"
 	tip.AnchorPoint = Vector2.new(0.5, 0.5)
 	tip.Position = UDim2.fromOffset(p2.X, p2.Y)
-	tip.Size = UDim2.fromOffset(28, 28)
+	tip.Size = UDim2.fromOffset(headSize, headSize)
 	tip.Rotation = angleDeg
 	tip.BackgroundTransparency = 1
-	tip.Text = "➤"
-	tip.TextColor3 = activeColor
+	tip.Text = "▸"
+	tip.TextColor3 = arrowColor
 	tip.TextScaled = true
 	tip.Font = Enum.Font.GothamBold
+	tip.ZIndex = 11
 	tip.Parent = overlayGui
 end
 
@@ -122,10 +132,11 @@ local function show2dMoveArrow(fromSq: string, toSq: string): ()
 	local fromObj: GuiObject? = findSquareGui(fromSq)
 	local toObj: GuiObject? = findSquareGui(toSq)
 	if not fromObj or not toObj then
-		warn("[RoChess] 2D squares not found:", fromSq, toSq)
+		warn("[RoChess] Squares not found in UI:", fromSq, toSq)
 		return
 	end
-	draw2dArrow(fromObj, toObj, Color3.fromRGB(0, 230, 120))
+	drawGuiArrow(fromObj, toObj, Color3.fromRGB(0, 235, 130))
+	print("[RoChess] Drew GUI arrow:", string.upper(fromSq), "->", string.upper(toSq))
 end
 local function getRequestFn(): HttpRequestFn?
 	if typeof(request) == "function" then
@@ -165,7 +176,7 @@ end
 local function fetchBestUciMove(fenInput: string?): string?
 	local req: HttpRequestFn? = getRequestFn()
 	if not req then
-		warn("[RoChess] HTTP function is nil; call ApplyBestMoveFromUci('e2e4') to test UI")
+		warn("[RoChess] HTTP request function is nil; test UI with ApplyBestMoveFromUci('e2e4')")
 		return nil
 	end
 
@@ -180,14 +191,20 @@ local function fetchBestUciMove(fenInput: string?): string?
 	})
 
 	if okVox and type(resVox) == "table" and type(resVox.Body) == "string" and #resVox.Body > 0 then
-		local decOk: boolean, data: any = pcall(function()
-			return HttpService:JSONDecode(resVox.Body)
-		end)
-		local move: string? = if decOk then extractUci(data) else nil
-		if move then
-			print("[RoChess] ChessVox move:", move)
-			return move
+		if string.find(resVox.Body, "504 Gateway Time%-out") then
+			warn("[RoChess] ChessVox 504 timeout")
+		else
+			local decOk: boolean, data: any = pcall(function()
+				return HttpService:JSONDecode(resVox.Body)
+			end)
+			local move: string? = if decOk then extractUci(data) else nil
+			if move then
+				print("[RoChess] Move from ChessVox:", move)
+				return move
+			end
 		end
+	else
+		warn("[RoChess] ChessVox request failed:", okVox, resVox)
 	end
 
 	local encodeOk: boolean, bodyStr: any = pcall(function()
@@ -195,25 +212,39 @@ local function fetchBestUciMove(fenInput: string?): string?
 	end)
 
 	if encodeOk and type(bodyStr) == "string" then
-		local okFb: boolean, resFb: any = pcall(req, {
-			Url = FALLBACK_URL,
-			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
-			Body = bodyStr,
-		})
-		if okFb and type(resFb) == "table" and type(resFb.Body) == "string" then
-			local decOk: boolean, data: any = pcall(function()
-				return HttpService:JSONDecode(resFb.Body)
-			end)
-			local move: string? = if decOk then extractUci(data) else nil
-			if move then
-				print("[RoChess] Fallback move:", move)
-				return move
+		for attempt: number = 1, 2 do
+			local okFb: boolean, resFb: any = pcall(req, {
+				Url = FALLBACK_URL,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = bodyStr,
+			})
+			if okFb and type(resFb) == "table" and type(resFb.Body) == "string" then
+				if string.find(resFb.Body, "504 Gateway Time%-out") then
+					warn("[RoChess] Fallback 504 timeout, attempt", attempt)
+					if attempt < 2 then
+						task.wait(1.5)
+						continue
+					end
+				end
+				local decOk: boolean, data: any = pcall(function()
+					return HttpService:JSONDecode(resFb.Body)
+				end)
+				local move: string? = if decOk then extractUci(data) else nil
+				if move then
+					print("[RoChess] Move from fallback:", move)
+					return move
+				end
+			else
+				warn("[RoChess] Fallback request failed:", okFb, resFb)
+				if attempt < 2 then
+					task.wait(1.5)
+				end
 			end
 		end
 	end
 
-	warn("[RoChess] No move returned from free APIs")
+	warn("[RoChess] Could not retrieve a move from free APIs")
 	return nil
 			end
 			local function applyBestMoveFromUci(uci: string): ()
@@ -236,18 +267,21 @@ local function updateBestMoveArrowByFen(fen: string?): ()
 end
 
 local function cleanup(): ()
-	clear2dArrow()
+	clearGuiArrow()
 	pcall(function()
 		overlayGui:Destroy()
 	end)
 end
 
-env.__ROCHESS_TS_CLEANUP = cleanup
+env.__ROCHESS_FULL_FIXED_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
 env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
-env.ClearRoChess2dArrow = clear2dArrow
+env.ClearRoChess2dArrow = clearGuiArrow
 
 task.spawn(function()
-	pcall(updateBestMoveArrowByFen, START_FEN)
+	local ok: boolean, err: any = pcall(updateBestMoveArrowByFen, START_FEN)
+	if not ok then
+		warn("[RoChess] Startup error:", err)
+	end
 end)
 			
