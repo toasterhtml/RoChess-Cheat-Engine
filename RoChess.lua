@@ -4,13 +4,12 @@ local Players = game:GetService("Players")
 
 local localPlayer = Players.LocalPlayer
 
-local API_KEY = "637a531d49bdbb9982525c2d1f72e281"
-local ENDPOINT = "https://api.aimlapi.com/v1/chat/completions"
-local MODEL_ID = "openai/gpt-4o-mini"
+local CHESS_API_URL = "https://chess-api.com/v1"
+local START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 local env: { [any]: any } = (typeof(getgenv) == "function" and getgenv()) or _G
-if typeof(env.__ROCHESS_FIXED_CLEANUP) == "function" then
-	pcall(env.__ROCHESS_FIXED_CLEANUP)
+if typeof(env.__ROCHESS_STOCKFISH_CLEANUP) == "function" then
+	pcall(env.__ROCHESS_STOCKFISH_CLEANUP)
 end
 local function getUiRoots(): { Instance }
 	local roots: { Instance } = {}
@@ -108,30 +107,6 @@ local function show2dMoveArrow(fromSq: string, toSq: string)
 	end
 	draw2dArrow(fromObj, toObj, Color3.fromRGB(0, 230, 120))
 end
-local function collectUiBoardSnapshot(): string
-	local lines: { string } = {}
-	for _, root in ipairs(getUiRoots()) do
-		for _, desc in ipairs(root:GetDescendants()) do
-			if desc:IsA("GuiObject") and desc.Visible then
-				local n = desc.Name
-				if string.match(n, "^[A-Ha-h][1-8]$") then
-					local pieceInfo = ""
-					for _, child in ipairs(desc:GetDescendants()) do
-						if child:IsA("ImageLabel") and child.Image ~= "" then
-							pieceInfo = child.Image
-							break
-						elseif child:IsA("TextLabel") and child.Text ~= "" then
-							pieceInfo = child.Text
-							break
-						end
-					end
-					table.insert(lines, string.upper(n) .. ":" .. (pieceInfo ~= "" and pieceInfo or "empty"))
-				end
-			end
-		end
-	end
-	return table.concat(lines, ", ")
-end
 local function getRequestFn(): ((any) -> any)?
 	if typeof(request) == "function" then
 		return request
@@ -148,48 +123,33 @@ local function getRequestFn(): ((any) -> any)?
 	return nil
 end
 
-local function fetchBestUciMove(positionOrSnapshot: string): string?
+local function fetchBestUciMove(fenInput: string?): string?
 	local req = getRequestFn()
 	if typeof(req) ~= "function" then
-		warn("HTTP request function is nil in this executor; use ApplyBestMoveFromUci('e2e4')")
+		warn("HTTP function is nil in executor; call ApplyBestMoveFromUci('e2e4') manually")
 		return nil
 	end
 
-	local bodyStr = ""
-	local encodeOk, encoded = pcall(function()
-		return HttpService:JSONEncode({
-			model = MODEL_ID,
-			temperature = 0.1,
-			max_tokens = 16,
-			messages = {
-				{
-					role = "system",
-					content = "Return ONLY the best chess move in UCI format like e2e4. No extra text.",
-				},
-				{
-					role = "user",
-					content = "Board state: " .. positionOrSnapshot,
-				},
-			},
-		})
+	local fen = if type(fenInput) == "string" and string.find(fenInput, "/")
+		then fenInput
+		else START_FEN
+
+	local encodeOk, bodyStr = pcall(function()
+		return HttpService:JSONEncode({ fen = fen })
 	end)
-	if not encodeOk or type(encoded) ~= "string" then
+	if not encodeOk or type(bodyStr) ~= "string" then
 		return nil
 	end
-	bodyStr = encoded
 
 	local ok, res = pcall(req, {
-		Url = ENDPOINT,
+		Url = CHESS_API_URL,
 		Method = "POST",
-		Headers = {
-			["Authorization"] = "Bearer " .. API_KEY,
-			["Content-Type"] = "application/json",
-		},
+		Headers = { ["Content-Type"] = "application/json" },
 		Body = bodyStr,
 	})
 
 	if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then
-		warn("AIML API request failed:", res)
+		warn("Chess API request failed:", res)
 		return nil
 	end
 
@@ -197,17 +157,22 @@ local function fetchBestUciMove(positionOrSnapshot: string): string?
 		return HttpService:JSONDecode(res.Body)
 	end)
 
-	if decodedOk and type(data) == "table" and type(data.choices) == "table" and type(data.choices[1]) == "table" then
-		local msg = data.choices[1].message
-		if type(msg) == "table" and type(msg.content) == "string" then
-			return string.match(string.lower(msg.content), "[a-h][1-8][a-h][1-8][qrbn]?")
+	if decodedOk and type(data) == "table" then
+		if type(data.from) == "string" and type(data.to) == "string" then
+			return string.lower(data.from .. data.to)
+		end
+		if type(data.move) == "string" then
+			return string.match(string.lower(data.move), "[a-h][1-8][a-h][1-8][qrbn]?")
+		end
+		if type(data.lan) == "string" then
+			return string.match(string.lower(data.lan), "[a-h][1-8][a-h][1-8][qrbn]?")
 		end
 	end
 
-	warn("Unexpected AIML API response:", res.Body)
+	warn("Unexpected Chess API response:", res.Body)
 	return nil
-end
-local function applyBestMoveFromUci(uci: string)
+	end
+	local function applyBestMoveFromUci(uci: string)
 	if type(uci) ~= "string" then
 		return
 	end
@@ -219,15 +184,8 @@ local function applyBestMoveFromUci(uci: string)
 	show2dMoveArrow(string.sub(clean, 1, 2), string.sub(clean, 3, 4))
 end
 
-local function updateBestMoveArrowByFen(fenOrSnapshot: string?)
-	local snapshot = if type(fenOrSnapshot) == "string" and #fenOrSnapshot > 0
-		then fenOrSnapshot
-		else collectUiBoardSnapshot()
-	local inputStr = if #snapshot > 0
-		then snapshot
-		else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-
-	local move = fetchBestUciMove(inputStr)
+local function updateBestMoveArrowByFen(fen: string?)
+	local move = fetchBestUciMove(fen)
 	if type(move) == "string" then
 		applyBestMoveFromUci(move)
 	end
@@ -240,12 +198,12 @@ local function cleanup()
 	end)
 end
 
-env.__ROCHESS_FIXED_CLEANUP = cleanup
+env.__ROCHESS_STOCKFISH_CLEANUP = cleanup
 env.ApplyBestMoveFromUci = applyBestMoveFromUci
 env.UpdateBestMoveArrowByFen = updateBestMoveArrowByFen
 env.ClearRoChess2dArrow = clear2dArrow
 
 task.spawn(function()
-	pcall(updateBestMoveArrowByFen)
+	pcall(updateBestMoveArrowByFen, START_FEN)
 end)
-		
+	
